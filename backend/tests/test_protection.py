@@ -481,6 +481,15 @@ class FetchOverdueTest(BackendTestCase):
             self.assertTrue(protection.snapshot()["fetch_overdue"])
 
 
+class RulesLockWaitTest(BackendTestCase):
+    """Apart from the lock tests, which set the wait to nothing."""
+
+    def test_a_screen_request_does_not_wait_minutes_for_it(self):
+        # The wait is in a request thread and under _REBUILD_LOCK: every other
+        # change on the screen queues behind it.
+        self.assertLessEqual(protection.RULES_LOCK_WAIT, 10)
+
+
 class RulesDirLockTest(BackendTestCase):
     """The panel and the daily refresh take turns at suricata-update.
 
@@ -521,6 +530,27 @@ class RulesDirLockTest(BackendTestCase):
             ok, _ = protection.rebuild(offline=True)
         self.assertTrue(ok)
         run.assert_called_once()
+
+    def test_the_files_the_refresh_reads_are_replaced_never_rewritten(self):
+        """A reader has the old file or the new one, never half of either.
+
+        Written in place, a refresh reading during a write saw an empty
+        disable.conf - every silenced signature back on - or an empty
+        drop.conf, which is blocking off.
+        """
+        state = protection.load_state()
+        for write, path in ((protection.write_disable_conf, protection.DISABLE_CONF),
+                            (protection.write_drop_conf, protection.DROP_CONF)):
+            with self.subTest(path=path.name):
+                write(state)
+                held = path.open("rb")          # a reader in the middle of it
+                self.addCleanup(held.close)
+                before = held.read()
+                write(state)
+                held.seek(0)
+                self.assertEqual(held.read(), before)
+                self.assertNotEqual(os.fstat(held.fileno()).st_ino, path.stat().st_ino)
+                self.assertFalse(path.with_name(path.name + ".tmp").exists())
 
     def test_the_helper_takes_the_same_lock(self):
         self.hold()
@@ -1921,10 +1951,15 @@ class StartupDropConfTest(BackendTestCase):
         main._refresh_drop_conf()
         self.assertTrue(protection.DISABLE_CONF.exists())
         # What the daily refresh itself demands before it runs.
+        # A rules directory of its own: the helper locks it, and the real one
+        # on a live sensor is held by its own refresh.
+        rules_dir = self.tmp / "rules-lock"
+        rules_dir.mkdir(exist_ok=True)
         proc = run_helper("rapi-rules-update", str(protection.DISABLE_CONF),
                           str(protection.DROP_CONF),
-                          path_prefix=self._suricata_update_stub())
-        self.assertNotEqual(proc.returncode, 3, proc.stderr)
+                          path_prefix=self._suricata_update_stub(),
+                          env={"RAPI_RULES_DIR": str(rules_dir), "RAPI_LOCK_WAIT": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def _suricata_update_stub(self):
         stub_dir = self.tmp / "stub-su"

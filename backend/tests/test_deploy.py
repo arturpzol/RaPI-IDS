@@ -2806,8 +2806,15 @@ class RulesUpdateTest(BackendTestCase):
         # Exit 4 is new rules on disk and an engine that would not read them.
         # Retried, that was twelve rebuilds of 68 000 rules for a problem no
         # download can fix.
-        self.assertIn("RestartPreventExitStatus=4", self.UNIT)
+        self.assertRegex(self.UNIT, r"(?m)^RestartPreventExitStatus=.*\b4\b")
         self.assertIn("exit 4", (DEPLOY / "rapi-rules-update").read_text())
+
+    def test_a_refusal_no_retry_can_fix_is_not_retried(self):
+        # 2 is a wrong command line, 3 a missing disable.conf or drop.conf.
+        # Retried, each was twelve identical refusals over six hours.
+        line = re.search(r"(?m)^RestartPreventExitStatus=(.*)$", self.UNIT).group(1).split()
+        self.assertIn("2", line)
+        self.assertIn("3", line)
 
     def test_the_tries_reach_past_a_night_without_network(self):
         burst = int(re.search(r"^StartLimitBurst=(\d+)$", self.UNIT, re.M).group(1))

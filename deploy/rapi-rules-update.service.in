@@ -26,5 +26,6 @@ Restart=on-failure
 RestartSec=30min
 # Exit 4 is new rules on disk and an engine that would not reload them.
 # Downloading again does not help with that: the next engine start reads them,
-# and so does the next night's run.
-RestartPreventExitStatus=4
+# and so does the next night's run. 2 and 3 are a wrong command line and a
+# missing disable.conf or drop.conf, which no retry fixes either.
+RestartPreventExitStatus=2 3 4

@@ -272,10 +272,11 @@ def apply(home_net: list[str], client_ip: str | None = None,
                     f"{name} is not there any more. Check the wiring and choose again.")
         _guard(profile, roles, hardware)
         value = normalise_home_net(home_net)
-        # Detection: the kernel forwards and the engine reads a copy. Blocking
-        # is the same two cables with the forwarding handed to the engine, and
-        # that belongs to the Detection mode switch. Both go through the same
-        # helper, which releases the two ports itself, in the one safe order.
+        # Applied in the mode the link is in: detecting (the kernel forwards,
+        # the engine reads a copy) or blocking (the engine forwards). Changing
+        # between the two belongs to the Detection mode switch. Both go through
+        # the same helper, which releases the two ports itself, in the one safe
+        # order.
         return _apply_bridge(stored, members, value)
 
     capture = roles.get("capture", "")
@@ -398,15 +399,48 @@ def set_inline_blocking(block: bool) -> tuple[bool, str]:
     return False, output
 
 
-def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dict[str, Any]:
-    """Put the device in the path of a link, detecting.
+def _blocking_on(members: list[str]) -> bool:
+    """True when the engine is forwarding between these two ports right now.
 
-    Through the same helper as the blocking switch, in its bridge mode, so there
-    is one implementation of how the link is built and one order it happens in.
+    protection.engine_pair() is the one definition, shared with the Protection
+    screen. Imported here because the protection module imports this one.
     """
-    ok, _, output = _inline("bridge", members, value)
-    steps = [{"step": "inline bridge", "ok": ok, "output": output}]
-    if ok:
+    from ..suricata import protection
+    return protection.engine_pair() == sorted(members)
+
+
+def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dict[str, Any]:
+    """Put the device in the path of a link, in the mode it is already in.
+
+    Through the same helper as the blocking switch, so there is one
+    implementation of how the link is built and one order it happens in.
+
+    The mode is kept. Apply always built the kernel bridge, so going back to
+    the wizard to add a home network switched blocking off without a word:
+    seen on a live device on 2026-10-28, which went on watching only. Turning
+    blocking on or off belongs to the Detection mode switch.
+    """
+    mode = "pair" if _blocking_on(members) else "bridge"
+    ok, fell_back, output = _inline(mode, members, value)
+    steps = [{"step": f"inline {mode}", "ok": ok, "output": output}]
+    if mode == "pair" and fell_back:
+        steps[0]["output"] = ("Blocking could not be kept on, so the link was put back "
+                              "on the kernel bridge: traffic flows and nothing is "
+                              "blocked.\n\n" + output)
+    elif mode == "pair" and not ok:
+        # The pair is down and its configuration stays behind, so the next Apply
+        # would read "blocking" and try the pair again, the same way, every
+        # time. The wizard was the way back to a working link before the mode
+        # was kept, and it has to stay one.
+        ok, fell_back, output = _inline("bridge", members, value)
+        if ok:
+            output = ("Blocking could not be kept on, so the link was rebuilt as a "
+                      "kernel bridge: traffic flows and nothing is blocked.\n\n" + output)
+        steps.append({"step": "inline bridge", "ok": ok, "output": output})
+    # Fallen back, the bridge is in effect with the new home networks: recorded
+    # as applied, so the blocking switch can try again from a known state.
+    in_effect = ok or fell_back
+    if in_effect:
         _home_net_changed()
         # Ports some earlier layout stripped that this one does not use. After
         # the bridge is up and never the two members: releasing a live bridge
@@ -420,7 +454,7 @@ def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dic
     # "ok", and nothing more: counted here, it made inline_members() answer
     # "not inline" for a live bridge, and the blocking switch then turned on the
     # queue, which bridged frames never reach, and reported blocking.
-    applied = ok
+    applied = in_effect
     done = all(step["ok"] for step in steps)
     settings.set(topology.SETTINGS_KEY, {
         **stored,

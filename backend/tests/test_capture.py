@@ -583,6 +583,10 @@ class BridgeApplyTest(BackendTestCase):
                                        return_value=three_ports()))
         self.run = self.enterContext(patch.object(capture, "_run",
                                                   return_value=(True, "ok")))
+        # Read from the engine configuration of the machine running the tests
+        # otherwise, which is a live sensor here.
+        self.blocking = self.enterContext(patch.object(capture, "_blocking_on",
+                                                       return_value=False))
         settings.set(topology.SETTINGS_KEY, {
             "profile": "bridge",
             "roles": {"bridge_a": "eth0", "bridge_b": "eth1", "management": "wlan0"},
@@ -602,6 +606,50 @@ class BridgeApplyTest(BackendTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.commands(), [
             [capture.INLINE, "bridge", "eth0", "eth1", "[10.10.0.0/16]"]])
+
+    def test_applying_again_keeps_blocking_on(self):
+        """Going back to the wizard for a home network is not a mode switch.
+
+        Apply always built the kernel bridge, and a live device that was
+        blocking went on watching only after its home networks were edited,
+        with nothing on the screen to say so.
+        """
+        self.blocking.return_value = True
+        result = capture.apply(["10.10.0.0/16", "10.20.0.0/16"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.commands(), [
+            [capture.INLINE, "pair", "eth0", "eth1", "[10.10.0.0/16,10.20.0.0/16]"]])
+
+    def test_blocking_that_cannot_be_kept_says_so_and_leaves_a_working_bridge(self):
+        self.blocking.return_value = True
+        self.run.return_value = (False, "fallback bridge: the engine would not start")
+        result = capture.apply(["10.10.0.0/16"])
+        self.assertFalse(result["ok"])
+        self.assertIn("could not be kept on", result["steps"][0]["output"])
+        # The bridge carries the link with the new networks, and the switch has
+        # to be able to try again from there.
+        stored = settings.get(topology.SETTINGS_KEY)
+        self.assertTrue(stored["applied"])
+        self.assertEqual(stored["home_net"], "[10.10.0.0/16]")
+
+    def test_a_pair_that_is_down_is_rebuilt_as_a_bridge(self):
+        # Its configuration stays behind, so without this every later Apply
+        # read "blocking", tried the pair again and failed the same way: the
+        # wizard was no longer a way back to a working link.
+        self.blocking.return_value = True
+        self.run.side_effect = [(False, "failed: the link is down: the engine would not start"),
+                                (True, "ok")]
+        result = capture.apply(["10.10.0.0/16"])
+        self.assertEqual([c[1] for c in self.commands()], ["pair", "bridge"])
+        self.assertFalse(result["ok"])
+        self.assertIn("rebuilt as a kernel bridge", result["steps"][1]["output"])
+        self.assertTrue(settings.get(topology.SETTINGS_KEY)["applied"])
+
+    def test_a_bridge_that_falls_back_does_not_speak_of_blocking(self):
+        # Blocking was never on; saying it could not be kept on is untrue.
+        self.run.return_value = (False, "fallback bridge: eth1 is not in the bridge")
+        result = capture.apply(["10.10.0.0/16"])
+        self.assertNotIn("Blocking", result["steps"][0]["output"])
 
     def test_the_engine_is_pointed_at_the_bridge_not_at_a_cable(self):
         # Listening on one member would see one direction of the conversation.
@@ -650,3 +698,36 @@ class BridgeApplyTest(BackendTestCase):
         with self.assertRaises(capture.ApplyError) as raised:
             capture.apply(["10.10.0.0/16"])
         self.assertIn("Reach the panel on wlan0", str(raised.exception))
+
+
+class BlockingOnTest(BackendTestCase):
+    """Whether the engine forwards between the two ports, read from its config."""
+
+    PAIR = """af-packet:
+  - interface: eth0
+    copy-mode: ips
+    copy-iface: eth1
+  - interface: eth1
+    copy-mode: ips
+    copy-iface: eth0
+  - interface: default
+"""
+
+    def engine_says(self, text: str):
+        path = self.tmp / "rapi-capture.yaml"
+        path.write_text(text)
+        from app.modules.suricata import protection
+        self.enterContext(patch.object(protection, "_config_files", return_value=[path]))
+
+    def test_a_pair_on_these_two_ports_is_blocking(self):
+        self.engine_says(self.PAIR)
+        self.assertTrue(capture._blocking_on(["eth0", "eth1"]))
+        self.assertTrue(capture._blocking_on(["eth1", "eth0"]))
+
+    def test_a_pair_on_other_ports_is_not_this_link(self):
+        self.engine_says(self.PAIR)
+        self.assertFalse(capture._blocking_on(["eth0", "eth2"]))
+
+    def test_the_kernel_bridge_is_watching(self):
+        self.engine_says("af-packet:\n  - interface: br-rapi\n    promisc: yes\n")
+        self.assertFalse(capture._blocking_on(["eth0", "eth1"]))

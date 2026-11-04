@@ -477,9 +477,23 @@ def load_state() -> dict[str, Any]:
     return state
 
 
+def _write_whole(path: Path, text: str) -> None:
+    """Replace a file in one step, so nobody reads it half written.
+
+    The daily refresh is another process and reads disable.conf and drop.conf
+    while it runs, and with a retry every half hour it runs often. Written in
+    place, a refresh landing during a write read an empty disable.conf (every
+    silenced signature and disabled category back on) or an empty drop.conf
+    (blocking off). A rename is atomic: a reader has the old file or the new.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def save_state(state: dict[str, Any]) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    _write_whole(STATE_PATH, json.dumps(state, indent=2))
 
 
 def write_disable_conf(state: dict[str, Any] | None = None) -> Path:
@@ -529,8 +543,7 @@ def write_disable_conf(state: dict[str, Any] | None = None) -> Path:
             lines.append(f"# {label}" if label else "#")
             lines.append(sid)
 
-    DISABLE_CONF.parent.mkdir(parents=True, exist_ok=True)
-    DISABLE_CONF.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_whole(DISABLE_CONF, "\n".join(lines) + "\n")
     return DISABLE_CONF
 
 
@@ -597,8 +610,7 @@ def write_drop_conf(state: dict[str, Any] | None = None) -> Path:
         lines.append(f"# {label}" if label else "#")
         lines.append(sid)
 
-    DROP_CONF.parent.mkdir(parents=True, exist_ok=True)
-    DROP_CONF.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_whole(DROP_CONF, "\n".join(lines) + "\n")
     return DROP_CONF
 
 
@@ -621,7 +633,11 @@ def rebuild_command(offline: bool) -> list[str]:
 
 
 # How long a rebuild from the panel waits for the daily refresh to finish.
-RULES_LOCK_WAIT = 120
+# Short: the wait happens in a request thread and under _REBUILD_LOCK, so every
+# other change on the screen queues behind it, and a refresh that is failing
+# at night can hold the lock for minutes. A quick "try again" is the better
+# answer than a screen that hangs for two minutes and then says the same.
+RULES_LOCK_WAIT = 5
 
 
 @contextlib.contextmanager
@@ -1071,6 +1087,19 @@ def _include_path(parent: Path, name: str) -> Path:
     """Relative names are relative to the file that included them, which is how
     the engine resolves them."""
     return Path(name) if name.startswith("/") else parent.parent / name
+
+
+def engine_pair() -> list[str]:
+    """The two interfaces the engine forwards between, or an empty list.
+
+    The one definition of "the inline link is blocking", for the Protection
+    screen and for the wizard, which must re-apply a layout in the mode it is
+    in. Read from the engine configuration, not from a flag of the panel's.
+    """
+    engine = _yaml_capture()
+    if not engine["copy_mode_ips"]:
+        return []
+    return sorted(engine["interfaces"])
 
 
 def _yaml_capture() -> dict[str, Any]:
