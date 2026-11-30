@@ -29,6 +29,9 @@ class ApplyRequest(BaseModel):
     # Home networks in CIDR form. Asked for rather than detected because a
     # mirror port carries VLANs this machine has no address on.
     home_net: list[str] = Field(default_factory=list, max_length=32)
+    # Inline layout only: read the port this device reaches the network through
+    # as well, because its own traffic never crosses the link.
+    watch_self: bool = False
 
 
 @router.get("/interfaces")
@@ -43,7 +46,8 @@ def get_topology(request: Request) -> dict[str, Any]:
     state = topology.state(auth.client_ip(request), auth.local_ip(request))
     # What the engine is actually listening on, which is not necessarily what
     # the wizard was told. The difference is the whole point of showing it.
-    state["engine"] = {"interfaces": protection.mode_info()["interfaces"]}
+    state["engine"] = {"interfaces": protection.mode_info()["interfaces"],
+                       "blocking": bool(protection.engine_pair())}
     return state
 
 
@@ -69,6 +73,7 @@ def home_net_suggestion(request: Request) -> dict[str, Any]:
 def apply_capture(body: ApplyRequest, request: Request) -> dict[str, Any]:
     """Point the engine at the chosen interface and restart it."""
     try:
-        return capture.apply(body.home_net, auth.client_ip(request), auth.local_ip(request))
+        return capture.apply(body.home_net, auth.client_ip(request), auth.local_ip(request),
+                             watch_self=body.watch_self)
     except capture.ApplyError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

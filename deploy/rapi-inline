@@ -2,8 +2,12 @@
 # Put an inline link into one of its two modes. Installed root-owned and called
 # by the panel over sudo.
 #
-#   rapi-inline bridge <a> <b> <home-net>   the kernel forwards, the engine reads a copy
-#   rapi-inline pair   <a> <b> <home-net>   the engine forwards, and drops what it is told
+#   rapi-inline bridge <a> <b> <home-net> [also]   the kernel forwards, the engine reads a copy
+#   rapi-inline pair   <a> <b> <home-net>          the engine forwards, and drops what it is told
+#
+# [also] is an interface the engine reads as well, passively: the device's own
+# way onto the network, whose traffic never crosses the link. The engine cannot
+# do that and block at once, see rapi-capture-apply, so a pair refuses it.
 #
 # Why one helper and not a sequence driven from the panel. The swap touches six
 # things that belong to four other helpers: the engine configuration, the
@@ -84,11 +88,12 @@ quietly() {  # quietly <command...>: run it, keep what it said if it fails
   return 1
 }
 
-[[ $# -eq 4 ]] || die "usage: $0 bridge|pair <a> <b> <home-net>"
+[[ $# -eq 4 || $# -eq 5 ]] || die "usage: $0 bridge|pair <a> <b> <home-net> [also]"
 MODE="$1"
 A="$2"
 B="$3"
 HOME_NET="$4"
+ALSO="${5:-}"
 
 # --- validation: nothing is touched before all of it passes --------------------
 
@@ -101,6 +106,12 @@ valid_name "$B" || die "not an interface name: $B"
 [[ -e "$SYS_NET/$A" ]] || die "no such interface: $A"
 [[ -e "$SYS_NET/$B" ]] || die "no such interface: $B"
 [[ "$HOME_NET" =~ ^\[[0-9a-fA-F:.,/]+\]$ ]] || die "not a network list: $HOME_NET"
+if [[ -n "$ALSO" ]]; then
+  [[ "$MODE" == bridge ]] || die "an inline pair cannot also watch $ALSO: the engine would stop blocking"
+  valid_name "$ALSO" || die "not an interface name: $ALSO"
+  [[ -e "$SYS_NET/$ALSO" ]] || die "no such interface: $ALSO"
+  [[ "$ALSO" != "$A" && "$ALSO" != "$B" ]] || die "$ALSO is one of the two inline interfaces"
+fi
 
 # Both modes take the address off both ports, so this is the one way this
 # helper could take the device off the network. Refused here, before step 1,
@@ -162,6 +173,8 @@ prepare_link() {
 configure() {
   if [[ "$1" == pair ]]; then
     "$CAPTURE_APPLY" "$A" "$HOME_NET" "$B"
+  elif [[ -n "$ALSO" ]]; then
+    "$CAPTURE_APPLY" "$BR" "$HOME_NET" "" "$ALSO"
   else
     "$CAPTURE_APPLY" "$BR" "$HOME_NET"
   fi

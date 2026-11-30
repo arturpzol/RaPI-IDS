@@ -46,7 +46,12 @@ class HomeNetworkTest(BackendTestCase):
 class ClassifyTest(BackendTestCase):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(geoip, "HOME_NET_STATE", self.tmp / "none"))
+        # HOME_NET given here, not left to the fallback: with no state file the
+        # module asks the installed engine, and a stock suricata.yaml puts all of
+        # 192.168.0.0/16 in HOME_NET, so the answer depended on the test machine.
+        state = self.tmp / "rapi-home-net"
+        state.write_text("[198.51.100.0/24]\n")
+        self.enterContext(patch.object(geoip, "HOME_NET_STATE", state))
         geoip.home_networks.cache_clear()
         self.addCleanup(geoip.home_networks.cache_clear)
 

@@ -1684,6 +1684,29 @@ class ModeMechanismTest(BackendTestCase):
             "home_net": "[10.10.0.0/16]", "applied": True,
         })
 
+    def test_blocking_is_refused_while_the_engine_watches_this_device(self):
+        """It would log one error, stop blocking, and every screen would say blocking."""
+        self._inline()
+        layout = settings.get(network_topology.SETTINGS_KEY)
+        settings.set(network_topology.SETTINGS_KEY, {**layout, "watch_self": True})
+        with self.assertRaises(protection.ModeRefused):
+            protection.set_mode(True)
+        self.helper.assert_not_called()
+        with patch.object(protection, "_yaml_capture", return_value={
+                "interfaces": ["br-rapi", "wlan0"], "copy_mode_ips": False,
+                "nfqueue": False, "cmdline": ""}):
+            mode = protection.mode_info()
+        self.assertFalse(mode["blocking_possible"])
+        self.assertIn("Also watch this device", mode["blocking_unavailable"])
+        self.assertIn("Also watch this device", mode["reason"])
+
+    def test_blocking_stays_open_on_a_link_not_watching_this_device(self):
+        self._inline()
+        with patch.object(protection, "_yaml_capture", return_value={
+                "interfaces": ["br-rapi"], "copy_mode_ips": False,
+                "nfqueue": False, "cmdline": ""}):
+            self.assertTrue(protection.mode_info()["blocking_possible"])
+
     def test_the_sentence_on_the_screen_matches_the_mechanism(self):
         """The one line an operator reads before accepting the outage risk.
 
@@ -1861,6 +1884,38 @@ class CaptureLinkTest(BackendTestCase):
         self.assertEqual(link["state"], "ok")
         self.assertIsNone(link["problem"])
         self.assertTrue(link["interfaces"][0]["carrier"])
+
+    def _watching(self, *names):
+        settings.set(network_topology.SETTINGS_KEY, {
+            "profile": "bridge", "watch_self": True, "applied": True,
+            "roles": {"bridge_a": "eth0", "bridge_b": "eth1", "management": "wlan0"},
+        })
+        return patch.object(protection, "_yaml_capture", return_value={
+            "interfaces": list(names), "copy_mode_ips": False, "nfqueue": False, "cmdline": ""})
+
+    def test_wi_fi_gone_for_the_night_says_nothing_about_the_link(self):
+        """The engine picks it up again by itself, and the link is still inspected."""
+        self._iface("br-rapi")
+        self._iface("wlan0", operstate="down", carrier=None)
+        with self._watching("br-rapi", "wlan0"):
+            link = protection.capture_link()
+        self.assertEqual(link["state"], "ok")
+        self.assertIsNone(link["problem"])
+
+    def test_the_same_port_as_the_capture_interface_is_still_reported(self):
+        self._iface("wlan0", operstate="down", carrier=None)
+        with patch.object(protection, "_yaml_capture", return_value={
+                "interfaces": ["wlan0"], "copy_mode_ips": False,
+                "nfqueue": False, "cmdline": ""}):
+            self.assertEqual(protection.capture_link()["state"], "bad")
+
+    def test_the_watched_port_missing_is_reported(self):
+        """The engine does not start without it, so this one is not quiet."""
+        self._iface("br-rapi")
+        with self._watching("br-rapi", "wlan0"):
+            link = protection.capture_link()
+        self.assertEqual(link["state"], "bad")
+        self.assertIn("wlan0", link["problem"])
 
     def test_an_interface_that_is_down_is_the_bad_case(self):
         self._iface("eth0", operstate="down", carrier=None)

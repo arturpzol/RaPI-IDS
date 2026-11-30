@@ -62,7 +62,7 @@ describe('Api', () => {
   it('applies the capture layout with the home networks', () => {
     api.applyCapture(['192.168.1.0/24']).subscribe();
     const request = http.expectOne({ method: 'POST', url: '/api/network/apply' });
-    expect(request.request.body).toEqual({ home_net: ['192.168.1.0/24'] });
+    expect(request.request.body).toEqual({ home_net: ['192.168.1.0/24'], watch_self: false });
     request.flush({});
   });
 });

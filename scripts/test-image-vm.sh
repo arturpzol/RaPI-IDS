@@ -820,6 +820,13 @@ fi
 
 sudo losetup -d "$LOOP"; LOOP=""
 [[ -n "$ROOT_ARG" ]] || { echo "no root= in the image's cmdline.txt" >&2; exit 1; }
+# net.ifnames=0 because the initramfs is ours, not the image's: mkinitramfs
+# copies the udev link files of the machine running this, and on one that does
+# not mask 99-default.link it renames eth0 to enp0s2 before the image's root is
+# even mounted. The image's own mask then has nothing left to keep, the engine
+# looks for eth0, and every run fails on the build machine's configuration.
+# Naming is out of reach here anyway (see the top of this file).
+KERNEL_ARGS="$ROOT_ARG rootfstype=ext4 rootwait console=ttyAMA0 net.ifnames=0"
 
 # --- boot -------------------------------------------------------------------
 [[ "$NICS" =~ ^[1-4]$ ]] || { echo "--nics takes 1 to 4" >&2; exit 2; }
@@ -888,7 +895,7 @@ if [[ $INTERACTIVE -eq 1 ]]; then
   exec qemu-system-aarch64 \
     -M virt "${ACCEL[@]}" -smp 4 -m "$RAM_MB" \
     -kernel "$KDIR/vmlinuz" -initrd "$KDIR/initrd.img" \
-    -append "$ROOT_ARG rootfstype=ext4 rootwait console=ttyAMA0" \
+    -append "$KERNEL_ARGS" \
     -drive file="$COPY",format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0 \
     "${NET[@]}" \
     -nographic
@@ -899,7 +906,7 @@ rm -f "$SERIAL" "$MON"
 qemu-system-aarch64 \
   -M virt "${ACCEL[@]}" -smp 4 -m "$RAM_MB" \
   -kernel "$KDIR/vmlinuz" -initrd "$KDIR/initrd.img" \
-  -append "$ROOT_ARG rootfstype=ext4 rootwait console=ttyAMA0 systemd.journald.forward_to_console=1" \
+  -append "$KERNEL_ARGS systemd.journald.forward_to_console=1" \
   -drive file="$COPY",format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0 \
   "${NET[@]}" \
   -display none -serial file:"$SERIAL" -monitor unix:"$MON",server,nowait &

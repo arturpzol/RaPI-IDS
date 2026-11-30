@@ -226,6 +226,25 @@
       <p class="banner warn">{{ note }}</p>
     }
 
+    @if (selfWatchPort(); as port) {
+      <label class="self-watch">
+        <input type="checkbox" [checked]="watchSelf()" [disabled]="engineBlocking()"
+               (change)="watchSelf.set($any($event.target).checked)" />
+        <span>
+          <strong>Also watch this device's own traffic</strong>
+          (<span class="mono">{{ port }}</span>). What this Pi sends and receives
+          over Wi-Fi never crosses the link, so without this nothing inspects it.
+          Include that network in the home networks.
+          @if (engineBlocking()) {
+            Not available while the link is blocking: the engine cannot do both.
+            Switch to Detection on the Protection screen first.
+          } @else {
+            It rules out blocking on the link: the engine cannot do both.
+          }
+        </span>
+      </label>
+    }
+
     @if (item.can_apply) {
       @if (item.id === 'bridge') {
         <p class="banner warn">
@@ -305,7 +324,9 @@
     <div class="card-title">Done</div>
     <p class="hint done-hint">
       The layout is applied and the engine listens on
-      <span class="mono">{{ captureIface() }}</span>. Whether traffic reaches it,
+      <span class="mono">{{ captureIface() }}</span>
+      @if (applyResult()?.also; as also) { and <span class="mono">{{ also }}</span> }.
+      Whether traffic reaches it,
       and whether it keeps up, shows on the IDS screen: the packet counters grow
       while traffic flows and capture loss stays near zero.
     </p>

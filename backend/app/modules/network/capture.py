@@ -244,13 +244,48 @@ def _home_net_changed() -> None:
     geoip.home_networks.cache_clear()
 
 
+def self_watch_port(stored: dict[str, Any] | None = None) -> str:
+    """The port the engine also reads for this device's own traffic, or nothing."""
+    if stored is None:
+        stored = settings.get(topology.SETTINGS_KEY) or {}
+    if not stored.get("watch_self"):
+        return ""
+    return (stored.get("roles") or {}).get("management", "")
+
+
+def _check_self_watch(management: str, members: list[str], hardware: dict[str, Any]) -> None:
+    """Refuse the two ways of watching this device that would cost more than it gives.
+
+    Wi-Fi only, because the engine does not survive the port going missing: named
+    in its configuration and absent at start, it exits after 69 s (measured on
+    8.0.7) and the link goes uninspected as well. An on-board radio keeps its name
+    and stays in the board, while a USB adapter's name moves between boots, which
+    is the reason the helpers match those cards by address.
+    """
+    link = next((l for l in hardware["links"] if l["name"] == management), None)
+    if link is None or link["kind"] != "wireless":
+        raise ApplyError(
+            "This device's own traffic can be watched only when the panel is reached "
+            "over Wi-Fi. The engine stops altogether if a wired adapter it was told "
+            "to read is missing at start, and the link would go uninspected with it."
+        )
+    if _blocking_on(members):
+        raise ApplyError(
+            "This device's own traffic cannot be watched while the link is blocking: "
+            "the engine would stop blocking. Switch the Detection mode to Detection "
+            "first, or leave this option off."
+        )
+
+
 def apply(home_net: list[str], client_ip: str | None = None,
-          local_ip: str | None = None) -> dict[str, Any]:
+          local_ip: str | None = None, watch_self: bool = False) -> dict[str, Any]:
     """Put the recorded layout into effect. Raises ApplyError before changing anything."""
     stored = settings.get(topology.SETTINGS_KEY) or {}
     profile = topology.PROFILES_BY_ID.get(stored.get("profile", ""))
     if profile is None:
         raise ApplyError("No layout has been chosen yet.")
+    if watch_self and profile.id != "bridge":
+        raise ApplyError("Only the inline layout can also watch this device's own traffic.")
     if not profile.can_apply:
         raise ApplyError(
             f"The panel cannot set up {profile.name!r} on its own yet. It needs a "
@@ -272,12 +307,15 @@ def apply(home_net: list[str], client_ip: str | None = None,
                     f"{name} is not there any more. Check the wiring and choose again.")
         _guard(profile, roles, hardware)
         value = normalise_home_net(home_net)
+        also = roles.get("management", "") if watch_self else ""
+        if watch_self:
+            _check_self_watch(also, members, hardware)
         # Applied in the mode the link is in: detecting (the kernel forwards,
         # the engine reads a copy) or blocking (the engine forwards). Changing
         # between the two belongs to the Detection mode switch. Both go through
         # the same helper, which releases the two ports itself, in the one safe
         # order.
-        return _apply_bridge(stored, members, value)
+        return _apply_bridge(stored, members, value, also)
 
     capture = roles.get("capture", "")
     if not capture:
@@ -354,7 +392,7 @@ def inline_members() -> list[str]:
     return members if all(members) else []
 
 
-def _inline(mode: str, members: list[str], value: str) -> tuple[bool, str, str]:
+def _inline(mode: str, members: list[str], value: str, also: str = "") -> tuple[bool, str, str]:
     """Run the swap helper. Returns (ok, fell_back, output).
 
     The helper answers in three ways and the panel needs all three: in place;
@@ -366,7 +404,8 @@ def _inline(mode: str, members: list[str], value: str) -> tuple[bool, str, str]:
     last line was almost never the fallback: every real fallback reached the
     operator as raw output, without being told the link still carries traffic.
     """
-    ok, output = _run([INLINE, mode, members[0], members[1], value], RESTART_TIMEOUT)
+    command = [INLINE, mode, members[0], members[1], value] + ([also] if also else [])
+    ok, output = _run(command, RESTART_TIMEOUT)
     fell_back = any(line.startswith("fallback bridge") for line in output.splitlines())
     return ok, fell_back, output
 
@@ -388,7 +427,10 @@ def set_inline_blocking(block: bool) -> tuple[bool, str]:
     stored = settings.get(topology.SETTINGS_KEY) or {}
     value = stored.get("home_net") or ""
 
-    ok, fell_back, output = _inline("pair" if block else "bridge", members, value)
+    # Back to detection keeps watching this device if it was. Without this, the
+    # switch pressed on a link already detecting would drop the port unannounced.
+    also = "" if block else self_watch_port(stored)
+    ok, fell_back, output = _inline("pair" if block else "bridge", members, value, also)
     if ok:
         _home_net_changed()
         return True, output
@@ -409,7 +451,8 @@ def _blocking_on(members: list[str]) -> bool:
     return protection.engine_pair() == sorted(members)
 
 
-def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dict[str, Any]:
+def _apply_bridge(stored: dict[str, Any], members: list[str], value: str,
+                  also: str = "") -> dict[str, Any]:
     """Put the device in the path of a link, in the mode it is already in.
 
     Through the same helper as the blocking switch, so there is one
@@ -421,7 +464,7 @@ def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dic
     blocking on or off belongs to the Detection mode switch.
     """
     mode = "pair" if _blocking_on(members) else "bridge"
-    ok, fell_back, output = _inline(mode, members, value)
+    ok, fell_back, output = _inline(mode, members, value, also)
     steps = [{"step": f"inline {mode}", "ok": ok, "output": output}]
     if mode == "pair" and fell_back:
         steps[0]["output"] = ("Blocking could not be kept on, so the link was put back "
@@ -459,10 +502,11 @@ def _apply_bridge(stored: dict[str, Any], members: list[str], value: str) -> dic
     settings.set(topology.SETTINGS_KEY, {
         **stored,
         "home_net": value,
+        "watch_self": bool(also),
         "applied": applied,
         "applied_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     })
     log.info("Bridge applied: %s over %s, home_net=%s, ok=%s",
              BRIDGE_NAME, members, value, done)
     return {"ok": done, "interface": BRIDGE_NAME, "home_net": value,
-            "steps": steps, "members": members}
+            "steps": steps, "members": members, "also": also}

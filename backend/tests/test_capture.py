@@ -274,6 +274,16 @@ class InlineBlockingTest(BackendTestCase):
     def commands(self):
         return [call.args[0] for call in self.run.call_args_list]
 
+    def test_the_switch_back_to_detection_keeps_watching_this_device(self):
+        """Pressed on a link already detecting, it would drop the port unannounced."""
+        stored = settings.get(topology.SETTINGS_KEY)
+        settings.set(topology.SETTINGS_KEY, {**stored, "watch_self": True})
+        self.run.return_value = (True, "ok bridge eth0,eth1")
+        ok, _ = capture.set_inline_blocking(False)
+        self.assertTrue(ok)
+        self.assertEqual(self.commands(), [
+            [capture.INLINE, "bridge", "eth0", "eth1", "[10.10.0.0/16]", "wlan0"]])
+
     def test_the_pair_is_the_layout_in_effect(self):
         self.assertEqual(capture.inline_members(), ["eth0", "eth1"])
 
@@ -606,6 +616,51 @@ class BridgeApplyTest(BackendTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.commands(), [
             [capture.INLINE, "bridge", "eth0", "eth1", "[10.10.0.0/16]"]])
+
+    def test_the_device_can_also_watch_its_own_wi_fi(self):
+        result = capture.apply(["10.10.0.0/16"], watch_self=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["also"], "wlan0")
+        self.assertEqual(self.commands(), [
+            [capture.INLINE, "bridge", "eth0", "eth1", "[10.10.0.0/16]", "wlan0"]])
+        self.assertEqual(capture.self_watch_port(), "wlan0")
+
+    def test_applying_without_it_stops_watching(self):
+        capture.apply(["10.10.0.0/16"], watch_self=True)
+        self.run.reset_mock()
+        capture.apply(["10.10.0.0/16"])
+        self.assertEqual(self.commands(), [
+            [capture.INLINE, "bridge", "eth0", "eth1", "[10.10.0.0/16]"]])
+        self.assertEqual(capture.self_watch_port(), "")
+
+    def test_it_cannot_be_asked_for_while_blocking(self):
+        """Refused with the link untouched: the engine would stop blocking."""
+        self.blocking.return_value = True
+        with self.assertRaisesRegex(capture.ApplyError, "stop blocking"):
+            capture.apply(["10.10.0.0/16"], watch_self=True)
+        self.assertEqual(self.commands(), [])
+
+    def test_only_wi_fi_can_be_watched(self):
+        """A wired adapter missing at start takes the whole engine down with it."""
+        wired = hardware([link("eth0"), link("eth1", mac="de:ad:be:ef:00:03"),
+                          link("eth2", mac="de:ad:be:ef:00:04", ipv4=["10.10.0.5/16"],
+                               subnets=["10.10.0.0/16"])], management="eth2")
+        settings.set(topology.SETTINGS_KEY, {
+            "profile": "bridge",
+            "roles": {"bridge_a": "eth0", "bridge_b": "eth1", "management": "eth2"},
+        })
+        with patch.object(capture.interfaces, "detect", return_value=wired):
+            with self.assertRaisesRegex(capture.ApplyError, "over Wi-Fi"):
+                capture.apply(["10.10.0.0/16"], watch_self=True)
+        self.assertEqual(self.commands(), [])
+
+    def test_a_new_layout_does_not_inherit_it(self):
+        settings.set(topology.SETTINGS_KEY, {
+            "profile": "self", "roles": {"capture": "wlan0"},
+        })
+        with self.assertRaisesRegex(capture.ApplyError, "Only the inline layout"):
+            capture.apply(["10.10.0.0/16"], watch_self=True)
+        self.assertEqual(self.commands(), [])
 
     def test_applying_again_keeps_blocking_on(self):
         """Going back to the wizard for a home network is not a mode switch.

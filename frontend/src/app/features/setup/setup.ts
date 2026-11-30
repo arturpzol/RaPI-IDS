@@ -49,6 +49,8 @@ export class Setup implements OnInit {
   /** The field holds what was applied, so the suggestion must not replace it. */
   private homeNetFromStore = false;
   protected readonly applyResult = signal<ApplyResult | null>(null);
+  /** Inline layout only: read this device's own Wi-Fi traffic as well. */
+  protected readonly watchSelf = signal(false);
 
   protected readonly profiles = computed(() => this.state()?.profiles ?? []);
 
@@ -94,6 +96,19 @@ export class Setup implements OnInit {
       || this.roles()['capture'] || this.roles()['bridge_a'] || '',
   );
 
+  /** The port that would carry this device's own traffic, when it can be
+   *  watched: the Wi-Fi the panel is reached over on an inline layout. The
+   *  backend makes the same check and has the last word. */
+  protected readonly selfWatchPort = computed(() => {
+    if (this.chosen() !== 'bridge') return '';
+    const name = this.roles()['management'] ?? '';
+    const link = this.state()?.hardware.links.find((l) => l.name === name);
+    return link?.kind === 'wireless' ? name : '';
+  });
+
+  /** The engine cannot read a passive port and block at once. */
+  protected readonly engineBlocking = computed(() => !!this.state()?.engine.blocking);
+
   /** The engine is listening somewhere right now, and it is not necessarily
    *  where this screen has been told to look. */
   protected readonly engineMismatch = computed(() => {
@@ -116,6 +131,9 @@ export class Setup implements OnInit {
           this.chosen.set(current.profile);
           this.roles.set({ ...current.roles });
         }
+        // What is in effect, so applying again for another reason does not
+        // quietly stop watching this device.
+        this.watchSelf.set(!!current.watch_self);
         // What was applied last, not a fresh guess from this Pi's addresses.
         // The field used to be filled with the guess every time, so applying
         // the wizard again quietly dropped any network or VLAN added by hand,
@@ -220,7 +238,8 @@ export class Setup implements OnInit {
     this.error.set('');
     this.applyResult.set(null);
 
-    this.api.applyCapture(this.homeNetList()).subscribe({
+    const watchSelf = this.watchSelf() && !!this.selfWatchPort() && !this.engineBlocking();
+    this.api.applyCapture(this.homeNetList(), watchSelf).subscribe({
       next: (result) => {
         this.busy.set(false);
         this.applyResult.set(result);

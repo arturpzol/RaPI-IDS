@@ -66,7 +66,7 @@ function state(overrides: Partial<TopologyState> = {}): TopologyState {
       profile('bridge', { available: false, reason: 'Needs 2 wired interfaces', can_apply: false }),
     ],
     current: { profile: '', roles: {}, chosen_at: '', applied: false, applied_at: '', home_net: '' },
-    engine: { interfaces: ['eth0'] },
+    engine: { interfaces: ['eth0'], blocking: false },
     ...overrides,
   } as TopologyState;
 }
@@ -169,6 +169,77 @@ describe('Setup', () => {
     expect(text).toContain('capture loss');
     expect(text).not.toContain('Listen');
     expect(dom.querySelector('probe-result')).toBeNull();
+  });
+
+  describe('watching this device as well', () => {
+    const inline = () => state({
+      profiles: [profile('bridge', {
+        roles: [{ id: 'bridge_a', label: 'A' }, { id: 'bridge_b', label: 'B' },
+                { id: 'management', label: 'Panel access' }],
+      })],
+    });
+
+    function open(topology: TopologyState, management = 'wlan0') {
+      const dom = build(topology);
+      component.pick(component.profiles().find((p: any) => p.id === 'bridge'));
+      component.setRole('bridge_a', 'eth0');
+      component.setRole('bridge_b', 'eth1');
+      component.setRole('management', management);
+      stored();
+      component.step.set(4);
+      fixture.detectChanges();
+      return dom;
+    }
+
+    beforeEach(() => {
+      api.applyCapture.and.returnValue(of({
+        ok: true, interface: 'br-rapi', home_net: '[10.10.0.0/16]', steps: [], also: 'wlan0',
+      } as any));
+    });
+
+    it('offers it on the inline layout when the panel is reached over Wi-Fi', () => {
+      const dom = open(inline());
+      expect(dom.querySelector('.self-watch')!.textContent).toContain('wlan0');
+    });
+
+    it('does not offer it for a wired way into the panel', () => {
+      const dom = open(inline(), 'eth2');
+      expect(dom.querySelector('.self-watch')).toBeNull();
+    });
+
+    it('sends the choice, and names the second port on the last step', () => {
+      const dom = open(inline());
+      const box = dom.querySelector<HTMLInputElement>('.self-watch input')!;
+      box.click();
+      fixture.detectChanges();
+      component.applyLayout();
+      fixture.detectChanges();
+      expect(api.applyCapture).toHaveBeenCalledWith(jasmine.any(Array), true);
+      expect(dom.textContent!.replace(/\s+/g, ' ')).toContain('br-rapi and wlan0');
+    });
+
+    it('stays off unless asked for', () => {
+      open(inline());
+      component.applyLayout();
+      expect(api.applyCapture).toHaveBeenCalledWith(jasmine.any(Array), false);
+    });
+
+    it('applying again keeps what is in effect', () => {
+      const topology = inline();
+      topology.current = { ...topology.current, watch_self: true };
+      open(topology);
+      component.applyLayout();
+      expect(api.applyCapture).toHaveBeenCalledWith(jasmine.any(Array), true);
+    });
+
+    it('is closed while the link is blocking, and says why', () => {
+      const topology = inline();
+      topology.engine = { interfaces: ['eth0', 'eth1'], blocking: true };
+      const dom = open(topology);
+      const box = dom.querySelector<HTMLInputElement>('.self-watch input')!;
+      expect(box.disabled).toBeTrue();
+      expect(dom.querySelector('.self-watch')!.textContent).toContain('while the link is blocking');
+    });
   });
 
   it('draws every layout, including the ones this device cannot do', () => {

@@ -2,7 +2,7 @@
 # Point the detection engine at a capture interface, with the home networks it
 # should treat as inside. Installed root-owned and called by the panel over sudo.
 #
-#   rapi-capture-apply <interface> <home-net> [peer-interface]
+#   rapi-capture-apply <interface> <home-net> [peer-interface] [also-interface]
 #
 # With a peer the engine is configured inline instead of passive: the two
 # interfaces become a pair, the engine reads from each and writes to the other,
@@ -10,6 +10,16 @@
 # af-packet IPS mode, and it is the only layout in this panel where a `drop`
 # rule stops anything. No kernel bridge is involved: the forwarding belongs to
 # the engine, so while it is down the link carries nothing.
+#
+# With an also-interface the engine reads that one as well, passively. It is how
+# a device in the path of a link also watches its own traffic, which leaves over
+# Wi-Fi and never crosses the link. Pass an empty peer to reach this argument.
+#
+# Never together with a peer. The engine reads the two as a contradiction and
+# settles it the worst way: it logs one error, runs in IDS mode and goes on
+# forwarding, so the link looks inline and no drop rule stops anything. Measured
+# here on 8.0.7, and suricata -T passes that configuration, so nothing later in
+# this script would catch it.
 #
 # The panel supplies two strings and nothing else. Everything written into the
 # engine configuration is generated here, so a compromised panel cannot use this
@@ -61,10 +71,11 @@ restore() {
   rm -f "${CAPTURE}.new" "${VARS}.new"
 }
 
-[[ $# -eq 2 || $# -eq 3 ]] || die "usage: $0 <interface> <home-net> [peer]"
+[[ $# -ge 2 && $# -le 4 ]] || die "usage: $0 <interface> <home-net> [peer] [also]"
 IFACE="$1"
 HOME_NET="$2"
 PEER="${3:-}"
+ALSO="${4:-}"
 
 # --- validation -------------------------------------------------------------
 
@@ -88,6 +99,13 @@ if [[ -n "$PEER" ]]; then
   # The engine would accept it and forward every packet it read straight back
   # out of the port it came from, which is a loop this script can see coming.
   [[ "$PEER" != "$IFACE" ]] || die "the two inline interfaces have to differ"
+fi
+
+if [[ -n "$ALSO" ]]; then
+  [[ -z "$PEER" ]] || die "an inline pair cannot also watch $ALSO: the engine would stop blocking"
+  [[ "$ALSO" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || die "not an interface name: $ALSO"
+  [[ -e "/sys/class/net/$ALSO" ]] || die "no such interface: $ALSO"
+  [[ "$ALSO" != "$IFACE" ]] || die "$ALSO is already the capture interface"
 fi
 
 # Addresses, prefixes, commas and the surrounding brackets. Deliberately narrow:
@@ -170,6 +188,20 @@ vlan:
   use-for-tracking: yes
 EOF
 else
+# The second interface of a device watching itself. Its own cluster id, because
+# one id across two interfaces would make them one load balancing group. No
+# promiscuous mode: this is the device's own traffic, and the port is its way
+# onto the network, not a sensor.
+ALSO_BLOCK=""
+if [[ -n "$ALSO" ]]; then
+  ALSO_BLOCK="  - interface: $ALSO
+    cluster-id: 96
+    cluster-type: cluster_flow
+    defrag: yes
+    disable-promisc: yes
+    ring-size: 8192
+"
+fi
 cat > "${CAPTURE}.new" <<EOF
 %YAML 1.1
 ---
@@ -187,7 +219,7 @@ af-packet:
     # about 256 here, which a single burst empties. Roughly 16 MB of locked
     # memory per worker, which even the smallest board this image targets has.
     ring-size: 8192
-  # Kept because replacing the key removes everything else under it, and this
+${ALSO_BLOCK}  # Kept because replacing the key removes everything else under it, and this
   # entry is what the engine falls back on for an interface it was not given
   # settings for.
   - interface: default
@@ -285,5 +317,5 @@ printf '%s\n' "$HOME_NET" > "$HOME_NET_STATE"
 if [[ -n "$PEER" ]]; then
   echo "ok inline=$IFACE,$PEER home_net=$HOME_NET"
 else
-  echo "ok interface=$IFACE home_net=$HOME_NET"
+  echo "ok interface=$IFACE${ALSO:+,$ALSO} home_net=$HOME_NET"
 fi

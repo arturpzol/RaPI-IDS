@@ -383,9 +383,9 @@ class InlineHelperTest(BackendTestCase):
     def _fail(self, *patterns: str) -> None:
         self.fails.write_text("".join(p + "\n" for p in patterns))
 
-    def _run(self, mode="pair", a="eth0", b="eth1", home_net="[10.10.0.0/16]"):
+    def _run(self, mode="pair", a="eth0", b="eth1", home_net="[10.10.0.0/16]", also=None):
         return run_helper(
-            "rapi-inline", mode, a, b, home_net,
+            "rapi-inline", mode, a, b, home_net, *([also] if also else []),
             env={
                 "RAPI_SYS_NET": str(self.sys_net),
                 "RAPI_NM_CONF_DIR": str(self.conf),
@@ -509,6 +509,71 @@ class InlineHelperTest(BackendTestCase):
         proc = self._run("bridge")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("eth1 is not in the bridge", proc.stdout + proc.stderr)
+
+    def test_a_bridge_can_also_watch_this_device(self):
+        proc = self._run(mode="bridge", also="wlan0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("rapi-capture-apply br-rapi [10.10.0.0/16]  wlan0", self.lines())
+
+    def test_a_fall_back_keeps_watching_this_device(self):
+        """The bridge is the same target, so the configuration is the same one."""
+        self._fail("rapi-bridge br-rapi up")
+        self._run(mode="bridge", also="wlan0")
+        applies = [l for l in self.lines() if l.startswith("rapi-capture-apply")]
+        self.assertGreaterEqual(len(applies), 2)
+        for line in applies:
+            self.assertTrue(line.endswith(" wlan0"), line)
+
+    def test_a_pair_refuses_to_watch_anything_else_before_touching_anything(self):
+        proc = self._run(mode="pair", also="wlan0")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("would stop blocking", proc.stderr)
+        self.assertEqual(self.lines(), [])
+
+    def test_the_port_watched_has_to_be_there_and_off_the_link(self):
+        for name in ("wlan9", "eth0", "eth1"):
+            with self.subTest(name=name):
+                self.log.write_text("")
+                proc = self._run(mode="bridge", also=name)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self.lines(), [])
+
+    def test_the_real_helper_takes_the_second_port_past_the_empty_peer(self):
+        """Stubs on both sides would let the empty argument go wrong unseen."""
+        (self.sys_net / "lo").mkdir()
+        (self.sys_net / "lo" / "address").write_text("00:00:00:00:00:00\n")
+        yaml = self.tmp / "suricata.yaml"
+        yaml.write_text("%YAML 1.1\n---\naf-packet:\n  - interface: eth0\n")
+        engine = self.bin / "suricata"
+        engine.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in --dump-config) '
+            "echo 'vars.address-groups.HOME_NET = [192.168.0.0/16]'; exit 0;; esac\n"
+            "exit 0\n")
+        engine.chmod(0o755)
+        capture_yaml = self.tmp / "rapi-capture.yaml"
+        proc = run_helper(
+            "rapi-inline", "bridge", "eth0", "eth1", "[10.10.0.0/16]", "lo",
+            env={
+                "RAPI_SYS_NET": str(self.sys_net),
+                "RAPI_NM_CONF_DIR": str(self.conf),
+                "RAPI_CAPTURE_APPLY_BIN": str(DEPLOY / "rapi-capture-apply"),
+                "RAPI_CAPTURE_IFACE_BIN": str(self.bin / "rapi-capture-iface"),
+                "RAPI_BRIDGE_BIN": str(self.bin / "rapi-bridge"),
+                "RAPI_IPS_MODE_BIN": str(self.bin / "rapi-ips-mode"),
+                "RAPI_SURICATA_YAML": str(yaml),
+                "RAPI_SURICATA_CAPTURE": str(capture_yaml),
+                "RAPI_SURICATA_VARS": str(self.tmp / "rapi-home-net.yaml"),
+                "RAPI_HOME_NET_STATE": str(self.tmp / "rapi-home-net"),
+                "RAPI_SURICATA_CONF_DIR": str(self.tmp),
+                "RAPI_INCLUDE_BIN": str(DEPLOY / "rapi-include"),
+            },
+            path_prefix=self.bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        written = capture_yaml.read_text()
+        self.assertIn("- interface: br-rapi", written)
+        self.assertIn("- interface: lo", written)
+        self.assertNotIn("copy-mode", written)
 
     def test_the_bridge_configuration_is_accepted_before_the_bridge_exists(self):
         """rapi-inline and the real rapi-capture-apply, together.
@@ -1872,8 +1937,10 @@ class CaptureApplyHelperTest(BackendTestCase):
         )
         engine.chmod(0o755)
 
-    def _apply(self, iface=None, home_net="[192.168.1.0/24]", peer=None):
+    def _apply(self, iface=None, home_net="[192.168.1.0/24]", peer=None, also=None):
         args = [iface or self.iface, home_net] + ([peer] if peer else [])
+        if also:
+            args += ([] if peer else [""]) + [also]
         return run_helper(
             "rapi-capture-apply", *args,
             env={
@@ -1895,6 +1962,39 @@ class CaptureApplyHelperTest(BackendTestCase):
                 proc = self._apply(iface=name)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("no such interface", proc.stderr)
+
+    def test_a_device_watching_itself_reads_a_second_interface(self):
+        """Its own traffic leaves over Wi-Fi and never crosses the link."""
+        proc = self._apply(iface="br-rapi", also="lo")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        written = self.capture_yaml.read_text()
+        entries = re.findall(r"- interface: (\S+)", written)
+        self.assertEqual(entries, ["br-rapi", "lo", "default"])
+        ids = re.findall(r"cluster-id: (\d+)", written)
+        self.assertEqual(len(ids), len(set(ids)), "one id would make them one group")
+        second = written.split("- interface: lo", 1)[1].split("- interface:", 1)[0]
+        self.assertIn("disable-promisc: yes", second)
+        self.assertNotIn("copy-mode", written)
+        self.assertIn("interface=br-rapi,lo", proc.stdout)
+
+    def test_a_pair_is_refused_a_second_port_for_the_stated_reason(self):
+        names = [n for n in sorted(os.listdir("/sys/class/net"))]
+        if len(names) < 2:
+            self.skipTest("needs two interfaces")
+        proc = self._apply(iface=names[0], peer=names[1], also=names[0])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("would stop blocking", proc.stderr)
+
+    def test_a_second_port_that_is_not_there_is_refused(self):
+        proc = self._apply(iface="br-rapi", also="eth99")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("no such interface: eth99", proc.stderr)
+        self.assertFalse(self.capture_yaml.exists())
+
+    def test_a_second_port_cannot_be_the_first(self):
+        proc = self._apply(iface="lo", also="lo")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.capture_yaml.exists())
 
     def test_a_pair_is_written_as_the_engine_forwarding_between_them(self):
         """The inline blocking mode, which is the only thing here that drops.

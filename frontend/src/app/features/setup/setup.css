@@ -195,3 +195,11 @@
   color: var(--text-dim);
 }
 
+.self-watch {
+  display: flex;
+  gap: .5rem;
+  align-items: flex-start;
+  margin: .75rem 0;
+  font-size: .85rem;
+}
+.self-watch input { margin-top: .2rem; }

@@ -34,7 +34,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("rapi-panel")
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 async def _backfill_alerts() -> None:

@@ -214,8 +214,9 @@ export class Api {
     return this.http.get<{ suggested: string[] }>(`${this.base}/network/home-net`);
   }
 
-  applyCapture(homeNet: string[]): Observable<ApplyResult> {
-    return this.http.post<ApplyResult>(`${this.base}/network/apply`, { home_net: homeNet });
+  applyCapture(homeNet: string[], watchSelf = false): Observable<ApplyResult> {
+    return this.http.post<ApplyResult>(`${this.base}/network/apply`,
+                                       { home_net: homeNet, watch_self: watchSelf });
   }
 
 

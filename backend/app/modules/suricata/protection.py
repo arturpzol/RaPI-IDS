@@ -1267,6 +1267,11 @@ MIRROR_CANNOT_BLOCK = (
     "would also stop the engine reading the mirror port. Blocking needs the "
     "inline layout, where the traffic crosses this Pi.")
 
+WATCHING_SELF_CANNOT_BLOCK = (
+    "The engine also reads this device's own traffic, and it cannot do that and "
+    "block at once: it would stop blocking and go on forwarding, with every screen "
+    "saying otherwise. Turn off \"Also watch this device\" in the network setup first.")
+
 LAYOUT_NOT_APPLIED = (
     "The layout chosen in the network setup has not been applied yet, so the "
     "engine is still running the previous one and blocking cannot tell what it "
@@ -1329,6 +1334,14 @@ def _catch_up_rules() -> tuple[bool, str]:
                    "on and nothing on the link changed.\n\n" + output[-4000:])
 
 
+def _blocking_refusal() -> str:
+    """Why blocking cannot be turned on with this layout, or nothing."""
+    if not _inline_layout():
+        return _queue_refusal()
+    from ..network import capture as network_capture
+    return WATCHING_SELF_CANNOT_BLOCK if network_capture.self_watch_port() else ""
+
+
 def set_mode(block: bool) -> tuple[bool, str]:
     """Put the engine in the forwarding path, or take it back out.
 
@@ -1348,7 +1361,7 @@ def set_mode(block: bool) -> tuple[bool, str]:
     fallen behind. Both mechanisms restart the engine, so the rebuilt file is
     what it starts with, and no reload of its own is needed.
     """
-    if block and not _inline_layout() and (refusal := _queue_refusal()):
+    if block and (refusal := _blocking_refusal()):
         # Refused before the rule set is touched. Switching back to detection
         # stays open: a device switched before this rule has to be able to
         # leave the state this refuses to enter.
@@ -1396,7 +1409,7 @@ def mode_info() -> dict[str, Any]:
     blocking = capture["nfqueue"] or capture["copy_mode_ips"]
     inline = bool(_inline_layout())
     mirror = _mirror_layout()
-    refusal = "" if inline else _queue_refusal()
+    refusal = _blocking_refusal()
     dropping = drop_rules()
     pending = scan_rules().blocking_pending
     can_switch = Path(IPS_MODE_BIN).exists() or inline
@@ -1501,9 +1514,15 @@ def capture_link() -> dict[str, Any]:
     if info["nfqueue"] or not links:
         return {"interfaces": links, "state": "ok", "problem": None}
 
+    # The port this device watches itself on says nothing about the link. Wi-Fi
+    # gone for the night is not "nothing reaches the engine", and the engine
+    # picks it up again by itself. Absent is different: the engine does not start
+    # without it, so that one stays below.
+    from ..network import capture as network_capture
+    own = network_capture.self_watch_port()
     missing = [l["name"] for l in links if not l["present"]]
-    down = [l["name"] for l in links if l["present"] and not l["up"]]
-    dark = [l["name"] for l in links if l["up"] and not l["carrier"]]
+    down = [l["name"] for l in links if l["present"] and not l["up"] and l["name"] != own]
+    dark = [l["name"] for l in links if l["up"] and not l["carrier"] and l["name"] != own]
 
     if missing:
         return {

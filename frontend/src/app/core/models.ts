@@ -586,6 +586,8 @@ export interface ApplyResult {
   interface: string;
   home_net: string;
   steps: CaptureStep[];
+  /** The port the engine also reads for this device's own traffic, if any. */
+  also?: string;
 }
 
 export interface TopologyProfile {
@@ -619,13 +621,14 @@ export interface TopologyChoice {
   applied: boolean;
   applied_at: string;
   home_net: string;
+  watch_self?: boolean;
 }
 
 export interface TopologyState {
   hardware: Hardware;
   profiles: TopologyProfile[];
   current: TopologyChoice;
-  engine: { interfaces: string[] };
+  engine: { interfaces: string[]; blocking: boolean };
 }
 
 export interface TopologySaved {
